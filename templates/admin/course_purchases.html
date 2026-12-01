@@ -23,6 +23,23 @@
     {% endif %}
   {% endwith %}
 
+  <div class="admin-card mb-4">
+    <h5 class="fw-semibold mb-2"><i class="fas fa-sync-alt me-2 text-primary"></i>Recover a Captured Payment</h5>
+    <p class="small text-muted mb-3">Verify an existing Razorpay order and restore access without creating or charging a new payment.</p>
+    <form method="POST" action="{{ url_for('admin_reconcile_course_purchase') }}" class="row g-2 align-items-end">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <div class="col-md-8">
+        <label for="recoveryOrderId" class="form-label small fw-semibold">Razorpay Order ID</label>
+        <input id="recoveryOrderId" name="order_id" class="form-control" maxlength="200" required autocomplete="off">
+      </div>
+      <div class="col-md-4">
+        <button type="submit" class="btn btn-outline-primary w-100">
+          <i class="fas fa-shield-alt me-1"></i>Verify &amp; Recover Access
+        </button>
+      </div>
+    </form>
+  </div>
+
   <!-- Summary Cards -->
   <div class="row g-3 mb-4">
     <div class="col-6 col-md-3">

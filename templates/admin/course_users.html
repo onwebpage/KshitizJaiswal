@@ -3,6 +3,41 @@
 {% block title %}Course Users - Admin Panel{% endblock %}
 
 {% block admin_content %}
+<style>
+    #createUserModal {
+        z-index: 1060;
+    }
+
+    #createUserModal .modal-dialog {
+        max-width: 520px;
+        margin: 1rem auto;
+    }
+
+    #createUserModal .modal-content {
+        max-height: calc(100vh - 2rem);
+        max-height: calc(100dvh - 2rem);
+    }
+
+    #createUserModal .modal-body {
+        overflow-y: auto;
+    }
+
+    @media (max-width: 575.98px) {
+        #createUserModal .modal-dialog {
+            width: calc(100% - 1rem);
+            max-width: none;
+            margin: 0.5rem auto;
+        }
+
+        #createUserModal .modal-footer {
+            flex-wrap: wrap;
+        }
+
+        #createUserModal .modal-footer .btn {
+            flex: 1 1 120px;
+        }
+    }
+</style>
 <div class="container-fluid p-4">
     <div class="d-flex justify-content-between align-items-center mb-4">
         <h2><i class="fas fa-users me-2"></i>Course Users</h2>
@@ -15,26 +50,26 @@
     </div>
 
     <!-- Create User Modal -->
-    <div class="modal fade" id="createUserModal" tabindex="-1" aria-hidden="true">
-        <div class="modal-dialog">
+    <div class="modal fade" id="createUserModal" tabindex="-1" aria-hidden="true" aria-labelledby="createUserModalTitle">
+        <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable">
             <div class="modal-content">
                 <div class="modal-header bg-success text-white">
-                    <h5 class="modal-title"><i class="fas fa-user-plus me-2"></i>Create Course User</h5>
+                    <h5 class="modal-title" id="createUserModalTitle"><i class="fas fa-user-plus me-2"></i>Create Course User</h5>
                     <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
                 </div>
                 <div class="modal-body">
                     <div id="createErrorBox" class="alert alert-danger d-none mb-3"></div>
                     <div class="mb-3">
                         <label class="form-label fw-semibold">Full Name <span class="text-danger">*</span></label>
-                        <input type="text" id="createName" class="form-control" placeholder="e.g. Kshitiz Jaiswal" required>
+                        <input type="text" id="createName" class="form-control" maxlength="200" placeholder="e.g. Kshitiz Jaiswal" required>
                     </div>
                     <div class="mb-3">
-                        <label class="form-label fw-semibold">Email</label>
-                        <input type="email" id="createEmail" class="form-control" placeholder="user@example.com">
+                        <label class="form-label fw-semibold">Email <span class="text-danger">*</span></label>
+                        <input type="email" id="createEmail" class="form-control" maxlength="200" placeholder="user@example.com" autocomplete="email" required>
                     </div>
                     <div class="mb-3">
                         <label class="form-label fw-semibold">Phone (optional)</label>
-                        <input type="text" id="createPhone" class="form-control" placeholder="+91 98765 43210">
+                        <input type="tel" id="createPhone" class="form-control" maxlength="20" placeholder="+91 98765 43210" autocomplete="tel">
                     </div>
                     {% if courses %}
                     <div class="mb-3">
@@ -45,6 +80,10 @@
                             <label class="form-check-label" for="course_{{ c.id }}">{{ c.title }} (₹{{ c.price }})</label>
                         </div>
                         {% endfor %}
+                    </div>
+                    {% else %}
+                    <div class="alert alert-warning small">
+                        No active courses are available. Activate a course before creating a user.
                     </div>
                     {% endif %}
                     <div class="form-check">
@@ -189,8 +228,7 @@
         </div>
     </div>
 
-    {% if users %}
-    <div class="card border-0 shadow-sm">
+    <div class="card border-0 shadow-sm" id="usersTableCard" {% if not users %}style="display:none"{% endif %}>
         <div class="card-body p-0">
             <div class="table-responsive">
                 <table class="table table-hover align-middle mb-0" id="usersTable">
@@ -243,7 +281,7 @@
             </div>
         </div>
     </div>
-    {% else %}
+    {% if not users %}
     <div class="text-center text-muted py-5" id="emptyState">
         <i class="fas fa-users fa-3x mb-3 opacity-25"></i>
         <p>{% if search %}No users found for "{{ search }}"{% else %}No course users yet{% endif %}</p>
@@ -495,9 +533,19 @@ function doCreateUser() {
     var email = document.getElementById('createEmail').value.trim();
     var phone = document.getElementById('createPhone').value.trim();
     var errBox = document.getElementById('createErrorBox');
+    var emailInput = document.getElementById('createEmail');
+    var selectedCourses = document.querySelectorAll('.createCourseCheck:checked');
 
-    if (!name || (!email && !phone)) {
-        errBox.textContent = 'Name and at least one of Email / Phone is required.';
+    if (!name) {
+        errBox.textContent = 'Full name is required.';
+        errBox.classList.remove('d-none'); return;
+    }
+    if (!email || !emailInput.checkValidity()) {
+        errBox.textContent = 'Enter a valid email address.';
+        errBox.classList.remove('d-none'); return;
+    }
+    if (!selectedCourses.length) {
+        errBox.textContent = 'Select at least one course to grant access.';
         errBox.classList.remove('d-none'); return;
     }
     errBox.classList.add('d-none');
@@ -511,7 +559,7 @@ function doCreateUser() {
     fd.append('name',  name);
     fd.append('email', email);
     fd.append('phone', phone);
-    document.querySelectorAll('.createCourseCheck:checked').forEach(function (cb) {
+    selectedCourses.forEach(function (cb) {
         fd.append('course_ids', cb.value);
     });
     fd.append('send_email', document.getElementById('createSendEmail').checked ? '1' : '0');
@@ -540,7 +588,7 @@ function doCreateUser() {
 
         var tbody = document.getElementById('usersTableBody');
         var empty = document.getElementById('emptyState');
-        var table = document.getElementById('usersTable');
+        var table = document.getElementById('usersTableCard');
 
         if (tbody) {
             var loginHtml = '';
@@ -632,9 +680,10 @@ function doCreateUser() {
             badge.textContent = (cur + 1) + ' users';
         }
 
-        _showAlert('success',
+        _showAlert(data.email_requested && !data.email_sent ? 'warning' : 'success',
             '<strong><i class="fas fa-check-circle me-1"></i>User created: ' + _esc(data.name) + '</strong><br>' +
             'Login ID: ' + _esc(data.login_id) + '<br>' +
+            _esc(data.email_status) + '<br>' +
             'Password: <code class="user-select-all fs-6">' + _esc(data.password) + '</code>' +
             ' <button class="btn btn-sm btn-outline-secondary py-0 px-1 ms-1" onclick="navigator.clipboard.writeText(\'' + data.password.replace(/'/g, "\\'") + '\')" title="Copy"><i class="fas fa-copy"></i></button>'
         );
@@ -659,5 +708,8 @@ document.getElementById('createUserModal').addEventListener('hidden.bs.modal', f
     btn.disabled = false;
     btn.innerHTML = '<i class="fas fa-user-plus me-1"></i>Create User';
 });
+
+/* Keep the fixed modal outside the admin content stacking context and navbar. */
+document.body.appendChild(document.getElementById('createUserModal'));
 </script>
 {% endblock %}

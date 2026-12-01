@@ -25,42 +25,64 @@
                     <div style="padding:32px 28px;">
 
                         {% if payment_type == 'course' %}
-                        <!-- Course Access Granted -->
                         <div style="background:#f8fafc;border-radius:14px;padding:18px 20px;margin-bottom:20px;border:1px solid #e2e8f0;">
                             <div style="display:flex;align-items:center;gap:12px;margin-bottom:6px;">
-                                <i class="fas fa-infinity" style="color:#7c3aed;font-size:1.2rem;"></i>
-                                <span style="font-weight:700;color:#1e293b;font-size:0.95rem;">Lifetime Course Access Granted</span>
+                                <i class="fas fa-unlock-alt" style="color:#7c3aed;font-size:1.2rem;"></i>
+                                <span style="font-weight:700;color:#1e293b;font-size:0.95rem;">Course Access Ready</span>
                             </div>
                             <p style="color:#64748b;font-size:0.85rem;margin:0;">
-                                You now have full access to <strong>{{ course_title or 'your course' }}</strong>.
+                                Your purchase of <strong>{{ course_title or 'your course' }}</strong> is confirmed.
                             </p>
                         </div>
-                        {% endif %}
 
-                        <!-- Credentials Notice -->
+                        {% if credentials_email_sent %}
                         <div style="background:linear-gradient(135deg,#f0fdf4,#dcfce7);border:1px solid #86efac;border-radius:14px;padding:18px 20px;margin-bottom:20px;">
                             <div style="display:flex;align-items:flex-start;gap:12px;">
                                 <div style="width:44px;height:44px;background:#25D366;border-radius:50%;display:flex;align-items:center;justify-content:center;flex-shrink:0;">
-                                    <i class="fab fa-whatsapp" style="color:#fff;font-size:1.2rem;"></i>
+                                    <i class="fas fa-envelope" style="color:#fff;font-size:1.2rem;"></i>
                                 </div>
                                 <div>
-                                    <p style="font-weight:700;color:#166534;margin:0 0 4px;font-size:0.9rem;">Credentials Sent!</p>
+                                    <p style="font-weight:700;color:#166534;margin:0 0 4px;font-size:0.9rem;">Login Details Emailed</p>
                                     <p style="color:#15803d;font-size:0.82rem;margin:0;line-height:1.5;">
-                                        Your <strong>login ID</strong> and <strong>password</strong> have been sent to your WhatsApp (and email if provided). Check your messages now.
+                                        Check your inbox and spam folder. You will be asked to change your password on first login.
                                     </p>
                                 </div>
                             </div>
                         </div>
+                        {% elif account_created and is_logged_in %}
+                        <div class="alert alert-warning" role="status">
+                            We could not email your login details. Your account is active and you are signed in; use the access button to set a new password before continuing.
+                        </div>
+                        {% elif is_logged_in %}
+                        <div class="alert alert-info" role="status">
+                            Your account is ready. Use the button below to access your course.
+                        </div>
+                        {% else %}
+                        <div class="alert alert-warning" role="status">
+                            Your purchase is confirmed. Sign in with your existing course account to access it.
+                        </div>
+                        {% endif %}
 
-                        <!-- Primary CTA: Dashboard -->
-                        <a href="{{ url_for('user_login') }}"
+                        {% if confirmation_email_sent %}
+                        <p class="small text-muted text-center">A purchase confirmation email was sent.</p>
+                        {% else %}
+                        <p class="small text-muted text-center">We could not send the confirmation email. Your payment and course access are still recorded.</p>
+                        {% endif %}
+                        {% endif %}
+
+                        <a href="{{ redirect_url or url_for('user_login') }}"
                            style="display:flex;align-items:center;justify-content:center;gap:10px;background:linear-gradient(135deg,#7c3aed,#4f46e5);color:#fff;text-decoration:none;padding:16px;border-radius:14px;font-weight:700;font-size:1.05rem;margin-bottom:10px;box-shadow:0 8px 24px rgba(124,58,237,0.35);">
                             <i class="fas fa-graduation-cap"></i>
-                            Go to My Dashboard
+                            {% if payment_type == 'course' %}Access Your Course{% else %}Go to My Dashboard{% endif %}
                         </a>
 
-                        {% if redirect_url %}
-                        <!-- Secondary: View Course -->
+                        {% if payment_type == 'course' and is_logged_in %}
+                        <a href="{{ url_for('my_courses') }}"
+                           style="display:flex;align-items:center;justify-content:center;gap:8px;background:#f1f5f9;color:#475569;text-decoration:none;padding:13px;border-radius:12px;font-weight:600;font-size:0.9rem;margin-bottom:24px;">
+                            <i class="fas fa-list" style="color:#667eea;"></i>
+                            View My Courses
+                        </a>
+                        {% elif payment_type != 'course' and redirect_url %}
                         <a href="{{ redirect_url }}"
                            style="display:flex;align-items:center;justify-content:center;gap:8px;background:#f1f5f9;color:#475569;text-decoration:none;padding:13px;border-radius:12px;font-weight:600;font-size:0.9rem;margin-bottom:24px;">
                             <i class="fas fa-play-circle" style="color:#667eea;"></i>

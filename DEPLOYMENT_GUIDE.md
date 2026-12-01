@@ -37,11 +37,16 @@ Set these environment variables in Render:
 **Optional (for payment functionality):**
 - `RAZORPAY_KEY_ID` - Your Razorpay API key
 - `RAZORPAY_KEY_SECRET` - Your Razorpay secret key
+- `RAZORPAY_WEBHOOK_SECRET` - Required for signed payment webhooks
 
 ### Step 5: Database Setup
-1. The PostgreSQL database will be created automatically
-2. Database tables will be created on first startup
-3. You can run the data migration script to populate initial content
+1. For a new installation, Render can create the PostgreSQL database and the app creates missing tables on startup.
+2. For an existing installation or rehosting, point `DATABASE_URL` to the existing database; do not create an empty replacement or run initial-data imports against it.
+3. Before deployment, take and verify a provider-side database snapshot, then test the release against a separate staging copy.
+4. The SQLite Clerk-ID schema migration runs transactionally, verifies row preservation and existing indexes/triggers, and stops startup if it cannot verify the rebuild.
+5. Run initial-data imports only when setting up a new database.
+
+**Email delivery:** Configure `RESEND_API_KEY` and `SMTP_FROM_EMAIL`, or set the sender address in the admin email settings. Verify delivery in staging before enabling paid purchases.
 
 ### Manual Deployment (Alternative)
 

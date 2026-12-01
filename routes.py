@@ -1,6 +1,6 @@
 from flask import render_template, request, jsonify, redirect, url_for, flash, session, abort
 from app import app, db, _error_log, log_app_error
-from models import DataManager, AdminUser, SiteContent, Reel, Opinion, Subscriber, SubscriptionTier, UserSubscription, Course, Module, Lesson, UserCourseAccess, SocialLink, ColumnVisibility, UserActivity, SiteConfig, CourseUser, StudentReview, LessonProgress
+from models import DataManager, AdminUser, SiteContent, Reel, Opinion, Subscriber, SubscriptionTier, UserSubscription, Course, Module, Lesson, UserCourseAccess, SocialLink, ColumnVisibility, UserActivity, SiteConfig, CourseUser, CoursePayment, StudentReview, LessonProgress
 from forms import NewsletterForm, PollVoteForm, AdminLoginForm, ReelForm, OpinionForm, HeroContentForm, PaymentSettingsForm, SubscriptionTierForm, CourseForm, ModuleForm, LessonForm, SocialLinkForm
 from utils import save_uploaded_file, save_video_file, calculate_poll_percentages, get_youtube_embed_url, get_video_info, slugify, load_whatsapp_settings
 from clerk_auth import clerk_auth_required, get_clerk_user, get_clerk_user_id
@@ -10,6 +10,8 @@ import json
 import hmac
 import hashlib
 import logging
+import re
+import uuid
 from datetime import datetime, timedelta
 from collections import deque
 
@@ -75,6 +77,20 @@ def admin_session_timeout():
         flash('Your session expired due to inactivity. Please log in again.', 'warning')
         return redirect(url_for('admin_login'))
     session['admin_last_activity'] = now
+
+
+@app.before_request
+def require_initial_course_password_change():
+    """Keep first-time course users on the password change page until they update it."""
+    user_id = session.get('course_user_id')
+    if not user_id or request.path.startswith('/admin/'):
+        return
+    if request.endpoint in ('change_password', 'user_logout', 'payment_success', 'static'):
+        return
+    user = db.session.get(CourseUser, user_id)
+    if user and user.must_change_password:
+        return redirect(url_for('change_password'))
+
 
 # Initialize Razorpay client
 razorpay_client = razorpay.Client(auth=(
@@ -3335,55 +3351,73 @@ def admin_create_course_user():
             return jsonify({'success': False, 'error': 'Not authenticated'}), 401
         return redirect(url_for('admin_login'))
 
-    name  = request.form.get('name', '').strip()
-    email = request.form.get('email', '').strip().lower() or None
+    name = request.form.get('name', '').strip()
+    email_input = request.form.get('email', '').strip()
     phone = request.form.get('phone', '').strip() or None
-    course_ids = request.form.getlist('course_ids')
+    course_id_values = request.form.getlist('course_ids')
     send_email_flag = request.form.get('send_email') == '1'
 
-    if not name or (not email and not phone):
-        msg = 'Name and at least one of Email / Phone is required.'
+    def creation_error(message, status=400):
         if is_ajax:
-            return jsonify({'success': False, 'error': msg}), 400
-        flash(msg, 'warning')
+            return jsonify({'success': False, 'error': message}), status
+        flash(message, 'warning' if status == 400 else 'danger')
         return redirect(url_for('admin_course_users'))
 
-    if email and CourseUser.get_by_identifier(email):
-        msg = f'A user with email {email} already exists.'
-        if is_ajax:
-            return jsonify({'success': False, 'error': msg}), 400
-        flash(msg, 'warning')
-        return redirect(url_for('admin_course_users'))
+    if not name:
+        return creation_error('Full name is required.')
+    if len(name) > 200:
+        return creation_error('Full name must be 200 characters or fewer.')
+    if not email_input:
+        return creation_error('Email address is required.')
 
-    # Step 1: Create the CourseUser in its own clean transaction
+    try:
+        from email_validator import EmailNotValidError, validate_email
+        email = validate_email(email_input, check_deliverability=False).normalized.lower()
+    except EmailNotValidError:
+        return creation_error('Enter a valid email address.')
+    if len(email) > 200:
+        return creation_error('Email address must be 200 characters or fewer.')
+    if phone and len(phone) > 20:
+        return creation_error('Phone number must be 20 characters or fewer.')
+    if phone:
+        digit_count = sum('0' <= character <= '9' for character in phone)
+        if digit_count < 7 or digit_count > 15:
+            return creation_error('Enter a valid phone number with 7 to 15 digits.')
+
+    if CourseUser.query.filter(db.func.lower(CourseUser.email) == email).first():
+        return creation_error(f'A user with email {email} already exists.')
+    if phone and CourseUser.get_by_identifier(phone):
+        return creation_error('A user with this phone number already exists.')
+
+    try:
+        course_ids = list(dict.fromkeys(int(value) for value in course_id_values))
+    except (TypeError, ValueError):
+        return creation_error('One or more selected courses are invalid.')
+    if not course_ids:
+        return creation_error('Select at least one course to grant access.')
+
+    courses = Course.query.filter(
+        Course.id.in_(course_ids),
+        Course.is_active.is_(True),
+    ).all()
+    if len(courses) != len(course_ids):
+        return creation_error('One or more selected courses are no longer available. Refresh and try again.')
+
+    # Commit the account and all selected course grants together to avoid partial creation.
     try:
         password = CourseUser.generate_password()
-        user = CourseUser(name=name, email=email, phone=phone, must_change_password=False)
+        user = CourseUser(name=name, email=email, phone=phone, must_change_password=True)
         user.set_password(password)
         db.session.add(user)
-        db.session.commit()
-    except Exception as ex:
-        db.session.rollback()
-        logging.error(f'admin_create_course_user DB error (user): {ex}')
-        msg = f'Database error creating user: {ex}'
-        if is_ajax:
-            return jsonify({'success': False, 'error': msg}), 500
-        flash(msg, 'danger')
-        return redirect(url_for('admin_course_users'))
-
-    new_user_id = user.id
-    created_at_str = user.created_at.strftime('%d %b %Y %H:%M') if user.created_at else '—'
-
-    # Step 2: Grant course accesses in a separate transaction (failures don't undo the user)
-    for cid in course_ids:
-        try:
-            from datetime import timedelta as _td
-            _c = Course.query.get(int(cid))
-            _expires = None
-            if _c and _c.validity_days and _c.validity_days > 0:
-                _expires = datetime.utcnow() + _td(days=_c.validity_days)
-            access = UserCourseAccess(
-                course_id=int(cid),
+        from datetime import timedelta as _td
+        for course in courses:
+            expires_at = (
+                datetime.utcnow() + _td(days=course.validity_days)
+                if course.validity_days and course.validity_days > 0
+                else None
+            )
+            db.session.add(UserCourseAccess(
+                course_id=course.id,
                 clerk_user_id=None,
                 guest_email=email,
                 guest_phone=phone,
@@ -3391,49 +3425,69 @@ def admin_create_course_user():
                 payment_status='manual',
                 account_created=True,
                 access_revoked=False,
-                expires_at=_expires,
+                expires_at=expires_at,
+            ))
+        db.session.commit()
+    except Exception as ex:
+        db.session.rollback()
+        from sqlalchemy.exc import IntegrityError
+        if isinstance(ex, IntegrityError):
+            logging.warning('admin_create_course_user: unique constraint rejected a duplicate account')
+            return creation_error(
+                'A user with this email or phone number already exists.',
+                409,
             )
-            db.session.add(access)
-            db.session.commit()
-        except Exception as _cex:
-            db.session.rollback()
-            logging.warning(f'admin_create_course_user: could not grant course {cid}: {_cex}')
+        logging.exception('admin_create_course_user database transaction failed')
+        return creation_error(
+            'The user and course access could not be saved. No account was created; please try again.',
+            500,
+        )
 
-    # Send credentials email (background — non-blocking)
-    email_status = 'Email not sent — share password manually.'
-    if send_email_flag and email:
-        import threading
-        from utils import send_email_credentials
+    new_user_id = user.id
+    created_at_str = user.created_at.strftime('%d %b %Y %H:%M') if user.created_at else '—'
+
+    email_sent = False
+    email_status = 'Credentials email was not requested.'
+    if send_email_flag:
         try:
-            _login_url = url_for('user_login', _external=True)
+            from utils import send_email_credentials
+            login_url = url_for('user_login', _external=True)
+            email_sent = bool(send_email_credentials(
+                email=email,
+                name=name,
+                login_id=email,
+                password=password,
+                login_url=login_url,
+            ))
+            if email_sent:
+                email_status = 'Login credentials were emailed successfully.'
+            else:
+                email_status = 'Account created, but the credentials email could not be delivered. Share the generated password securely.'
+                logging.error('admin_create_course_user: credential email delivery failed for user_id=%s', new_user_id)
         except Exception:
-            _login_url = '/'
-        _login_id  = email or phone
-        def _send_creds_bg(_e=email, _n=name, _lid=_login_id, _pw=password, _lu=_login_url):
-            try:
-                send_email_credentials(email=_e, name=_n, login_id=_lid, password=_pw, login_url=_lu)
-            except Exception as _ex:
-                logging.error(f'admin_create_course_user bg email error: {_ex}')
-        threading.Thread(target=_send_creds_bg, daemon=True).start()
-        email_status = 'Email is being sent in background ✅.'
+            email_status = 'Account created, but the credentials email could not be delivered. Share the generated password securely.'
+            logging.exception('admin_create_course_user: credential email raised an exception for user_id=%s', new_user_id)
 
     if is_ajax:
         return jsonify({
             'success': True,
             'user_id': new_user_id,
             'name': name,
-            'login_id': email or phone,
+            'login_id': email,
             'password': password,
             'email_status': email_status,
+            'email_sent': email_sent,
+            'email_requested': send_email_flag,
             'created_at': created_at_str,
         })
 
+    from markupsafe import escape
     flash(
-        f'User <strong>{name}</strong> created. '
-        f'Login ID: <strong>{email or phone}</strong> | '
-        f'Password: <strong>{password}</strong>. '
+        f'User <strong>{escape(name)}</strong> created. '
+        f'Login ID: <strong>{escape(email)}</strong> | '
+        f'Password: <strong>{escape(password)}</strong>. '
         + email_status,
-        'success'
+        'warning' if send_email_flag and not email_sent else 'success'
     )
     return redirect(url_for('admin_course_users'))
 
@@ -4615,10 +4669,13 @@ def change_password():
         current_password = request.form.get('current_password', '').strip()
         new_password = request.form.get('new_password', '').strip()
         confirm_password = request.form.get('confirm_password', '').strip()
+        forced_change = bool(course_user.must_change_password)
 
-        if not all([current_password, new_password, confirm_password]):
-            error = 'All fields are required.'
-        elif not course_user.check_password(current_password):
+        if not new_password or not confirm_password:
+            error = 'Enter and confirm your new password.'
+        elif not forced_change and not current_password:
+            error = 'Enter your current password.'
+        elif not forced_change and not course_user.check_password(current_password):
             error = 'Current password is incorrect.'
         elif len(new_password) < 6:
             error = 'New password must be at least 6 characters.'
@@ -4984,7 +5041,12 @@ def course_detail(course_id):
     course_data['preview_subtitle'] = course.preview_subtitle or ''
 
     # Parse course features for sidebar bullets
-    _default_features = ['Lifetime access', 'Mobile & desktop friendly', 'Certificate of completion', 'Learn at your own pace']
+    access_feature = (
+        f'{course.validity_days}-day access'
+        if course.validity_days and course.validity_days > 0
+        else 'Lifetime access'
+    )
+    _default_features = [access_feature, 'Mobile & desktop friendly', 'Certificate of completion', 'Learn at your own pace']
     try:
         _parsed = json.loads(course.course_features) if course.course_features else []
         course_features_list = _parsed if _parsed else _default_features
@@ -5156,256 +5218,436 @@ def lesson_view(course_id, lesson_id):
                          overall_pct=overall_pct,
                          progress_user_id=progress_user_id or '')
 
-@app.route('/course/<int:course_id>/purchase', methods=['POST'])
-def purchase_course(course_id):
-    """Initiate course purchase — no login required"""
-    course = Course.query.get_or_404(course_id)
+def _complete_course_payment(order_entity, payment_entity, establish_session=False):
+    """Idempotently record a provider-confirmed course payment and grant access."""
+    order_id = order_entity.get('id')
+    payment_id = payment_entity.get('id')
+    notes = order_entity.get('notes') or {}
+    try:
+        course_id = int(notes.get('course_id'))
+    except (TypeError, ValueError):
+        raise ValueError("The provider order is not linked to a course.")
 
-    clerk_user_id = get_clerk_user_id()
-    course_user   = get_course_user()
-
-    data = request.get_json() or {}
-    guest_name  = data.get('name',  '').strip()
-    guest_email = data.get('email', '').strip()
-    guest_phone = data.get('phone', '').strip()
-
-    if not guest_name or not guest_email:
-        return jsonify({'success': False, 'message': 'Please provide your name and email address.'}), 400
-
-    # Fill in from CourseUser session if fields are missing
-    if course_user:
-        if not guest_name  and course_user.name:  guest_name  = course_user.name
-        if not guest_email and course_user.email: guest_email = course_user.email
-        if not guest_phone and course_user.phone: guest_phone = course_user.phone
-
-    # Check for existing access
-    if clerk_user_id and UserCourseAccess.has_access(clerk_user_id, course_id):
-        return jsonify({'success': False, 'message': 'You already have access to this course'}), 400
-    if course_user and course_user.has_course_access(course_id):
-        return jsonify({'success': False, 'message': 'You already have access to this course'}), 400
-    if guest_email and UserCourseAccess.has_access_by_email(guest_email, course_id):
-        return jsonify({'success': False, 'message': 'This email already has access to this course. Please log in.'}), 400
+    course = Course.query.get(course_id)
+    if not course:
+        raise ValueError("The course associated with this payment is unavailable.")
 
     try:
-        import time
-        amount = int(course.price) * 100
-        receipt = f'crs_{course_id}_{int(time.time())}'
+        order_amount = int(order_entity.get('amount'))
+        payment_amount = int(payment_entity.get('amount'))
+    except (TypeError, ValueError):
+        raise ValueError("The provider returned an invalid payment amount.")
+    try:
+        noted_amount = int(notes['amount_paise']) if notes.get('amount_paise') else None
+    except (TypeError, ValueError):
+        raise ValueError("The provider order contains an invalid amount.")
+    if (order_amount <= 0 or order_amount % 100 != 0
+            or payment_amount != order_amount
+            or (noted_amount is not None and noted_amount != order_amount)
+            or order_entity.get('currency') != 'INR'
+            or payment_entity.get('currency') != 'INR'
+            or payment_entity.get('order_id') != order_id
+            or payment_entity.get('status') != 'captured'):
+        raise ValueError("The provider payment does not match the course order.")
+    if not order_id or not payment_id:
+        raise ValueError("The provider payment is missing its order identifiers.")
 
+    buyer_email = (notes.get('buyer_email') or '').strip().lower()
+    buyer_name = (notes.get('buyer_name') or '').strip()
+    buyer_phone = (notes.get('buyer_phone') or '').strip()
+    clerk_user_id = (notes.get('clerk_user_id') or '').strip() or None
+    if not buyer_email or '@' not in buyer_email or not buyer_name:
+        raise ValueError("The provider order is missing required buyer details.")
+
+    payment_record = CoursePayment.query.filter_by(order_id=order_id).first()
+    existing_payment = CoursePayment.query.filter_by(payment_id=payment_id).first()
+    if existing_payment and existing_payment.order_id != order_id:
+        raise ValueError("The provider payment is already associated with another order.")
+    if payment_record:
+        if (payment_record.course_id != course_id
+                or payment_record.amount != order_amount
+                or payment_record.buyer_email.lower() != buyer_email):
+            raise ValueError("The provider order does not match its stored purchase.")
+        if payment_record.payment_id and payment_record.payment_id != payment_id:
+            raise ValueError("The provider order was already completed by another payment.")
+    else:
+        payment_record = CoursePayment(
+            request_key='recovered:' + hashlib.sha256(order_id.encode('utf-8')).hexdigest(),
+            order_id=order_id,
+            course_id=course_id,
+            clerk_user_id=clerk_user_id,
+            buyer_name=buyer_name,
+            buyer_email=buyer_email,
+            buyer_phone=buyer_phone or None,
+            amount=order_amount,
+            currency='INR',
+            status='pending',
+        )
+        db.session.add(payment_record)
+
+    if existing_payment and existing_payment is not payment_record:
+        raise ValueError("The provider payment is already associated with another purchase.")
+
+    course_user = None
+    if not clerk_user_id:
+        raw_course_user_id = notes.get('course_user_id')
+        if raw_course_user_id:
+            try:
+                course_user = db.session.get(CourseUser, int(raw_course_user_id))
+            except (TypeError, ValueError):
+                course_user = None
+        if not course_user:
+            course_user = CourseUser.get_by_identifier(buyer_email)
+        if not course_user and buyer_phone:
+            course_user = CourseUser.get_by_identifier(buyer_phone)
+        if course_user and not course_user.email:
+            course_user.email = buyer_email
+
+    created_password = None
+    account_created = False
+    if not clerk_user_id and not course_user:
+        created_password = CourseUser.generate_password()
+        course_user = CourseUser(
+            name=buyer_name,
+            email=buyer_email,
+            phone=buyer_phone or None,
+            must_change_password=True,
+        )
+        course_user.set_password(created_password)
+        db.session.add(course_user)
+        db.session.flush()
+        account_created = True
+
+    payment_record.clerk_user_id = clerk_user_id
+    payment_record.course_user_id = course_user.id if course_user else None
+    payment_record.active_order_key = None
+    payment_record.payment_id = payment_id
+    payment_record.status = 'paid'
+    payment_record.account_created = payment_record.account_created or account_created
+    payment_record.paid_at = payment_record.paid_at or datetime.utcnow()
+    payment_record.buyer_name = buyer_name
+    payment_record.buyer_email = buyer_email
+    payment_record.buyer_phone = buyer_phone or None
+
+    access = UserCourseAccess.query.filter(
+        db.or_(
+            UserCourseAccess.order_id == order_id,
+            UserCourseAccess.payment_id == payment_id,
+        )
+    ).first()
+    if access and access.course_id != course_id:
+        raise ValueError("The provider payment is already linked to a different course.")
+    if access and access.payment_id and access.payment_id != payment_id:
+        raise ValueError("The provider order was already completed by another payment.")
+
+    if not access:
+        if clerk_user_id:
+            existing_access = UserCourseAccess.query.filter_by(
+                clerk_user_id=clerk_user_id,
+                course_id=course_id,
+                access_revoked=False,
+            ).first()
+        else:
+            identity_filters = [
+                db.func.lower(UserCourseAccess.guest_email) == buyer_email,
+            ]
+            if buyer_phone:
+                identity_filters.append(UserCourseAccess.guest_phone == buyer_phone)
+            existing_access = UserCourseAccess.query.filter(
+                UserCourseAccess.course_id == course_id,
+                UserCourseAccess.access_revoked.is_(False),
+                db.or_(*identity_filters),
+            ).first()
+        if not existing_access:
+            expires_at = None
+            if course.validity_days and course.validity_days > 0:
+                expires_at = datetime.utcnow() + timedelta(days=course.validity_days)
+            access = UserCourseAccess(
+                clerk_user_id=clerk_user_id,
+                course_id=course_id,
+                payment_id=payment_id,
+                order_id=order_id,
+                payment_status='success',
+                amount_paid=order_amount // 100,
+                guest_name=buyer_name,
+                guest_email=buyer_email,
+                guest_phone=buyer_phone or None,
+                account_created=account_created,
+                access_revoked=False,
+                expires_at=expires_at,
+            )
+            db.session.add(access)
+    elif course_user:
+        access.guest_name = buyer_name
+        access.guest_email = buyer_email
+        access.guest_phone = buyer_phone or None
+        access.account_created = access.account_created or account_created
+
+    db.session.commit()
+
+    if (establish_session and course_user
+            and (account_created or get_course_user_id() == course_user.id)):
+        session['course_user_id'] = course_user.id
+
+    confirmation_email_sent = bool(payment_record.confirmation_email_sent)
+    credentials_email_sent = bool(payment_record.credentials_email_sent)
+    try:
+        from utils import send_course_purchase_confirmation, send_email_credentials
+
+        if not confirmation_email_sent:
+            confirmation_email_sent = bool(send_course_purchase_confirmation(
+                email=buyer_email,
+                name=buyer_name,
+                course_title=course.title,
+                amount_paid=order_amount // 100,
+                my_courses_url=url_for('my_courses', _external=True),
+                login_url=url_for('user_login', _external=True),
+            ))
+            if confirmation_email_sent:
+                payment_record.confirmation_email_sent = True
+                db.session.commit()
+
+        if created_password:
+            credentials_email_sent = bool(send_email_credentials(
+                email=buyer_email,
+                name=buyer_name,
+                login_id=buyer_email,
+                password=created_password,
+                login_url=url_for('user_login', _external=True),
+            ))
+            if credentials_email_sent:
+                payment_record.credentials_email_sent = True
+                db.session.commit()
+        if not confirmation_email_sent or (created_password and not credentials_email_sent):
+            logging.error("Course payment recorded, but one or more purchase emails failed.")
+    except Exception:
+        db.session.rollback()
+        logging.exception("Course payment email delivery failed after the purchase was committed.")
+
+    return {
+        'course_id': course.id,
+        'course_title': course.title,
+        'access_url': url_for('course_detail', course_id=course.id),
+        'confirmation_email_sent': confirmation_email_sent,
+        'credentials_email_sent': credentials_email_sent,
+        'account_created': payment_record.account_created,
+    }
+
+
+@app.route('/course/<int:course_id>/purchase', methods=['POST'])
+def purchase_course(course_id):
+    """Create or reuse an idempotent Razorpay order for a course."""
+    course = Course.query.get_or_404(course_id)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'success': False, 'message': 'Please check the purchase details and try again.'}), 400
+
+    clerk_user_id = get_clerk_user_id()
+    course_user = get_course_user()
+    buyer_name = str(data.get('name') or '').strip()
+    buyer_email = str(data.get('email') or '').strip().lower()
+    buyer_phone = str(data.get('phone') or '').strip()
+    if course_user and not clerk_user_id:
+        buyer_name = course_user.name or buyer_name
+        buyer_email = (course_user.email or buyer_email).lower()
+        buyer_phone = course_user.phone or buyer_phone
+
+    if (not buyer_name or len(buyer_name) > 200 or len(buyer_email) > 200
+            or not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', buyer_email)):
+        return jsonify({'success': False, 'message': 'Please provide a valid name and email address.'}), 400
+    if len(buyer_phone) > 20:
+        return jsonify({'success': False, 'message': 'Please provide a valid phone number.'}), 400
+
+    request_key = str(data.get('request_key') or '')
+    if not re.fullmatch(r'[A-Za-z0-9._:-]{8,100}', request_key):
+        return jsonify({'success': False, 'message': 'Please refresh the page and try again.'}), 400
+
+    existing_user = course_user if not clerk_user_id else None
+    if not existing_user:
+        existing_user = CourseUser.get_by_identifier(buyer_email)
+    if not existing_user and not clerk_user_id and buyer_phone:
+        existing_user = CourseUser.get_by_identifier(buyer_phone)
+    if existing_user and not course_user and not clerk_user_id:
+        return jsonify({
+            'success': False,
+            'message': 'This contact belongs to an existing course account. Please sign in before purchasing.',
+        }), 409
+    if existing_user and not course_user and existing_user.email:
+        buyer_email = existing_user.email.strip().lower()
+        buyer_name = existing_user.name or buyer_name
+        buyer_phone = existing_user.phone or buyer_phone
+
+    if clerk_user_id and UserCourseAccess.has_access(clerk_user_id, course_id):
+        return jsonify({'success': False, 'message': 'You already have access to this course.'}), 409
+    if existing_user and existing_user.has_course_access(course_id):
+        return jsonify({'success': False, 'message': 'You already have access to this course.'}), 409
+    if UserCourseAccess.has_access_by_email(buyer_email, course_id):
+        return jsonify({'success': False, 'message': 'This email already has access to this course. Please sign in.'}), 409
+
+    amount = int(course.price) * 100
+    stored_course_user_id = existing_user.id if existing_user and not clerk_user_id else None
+    active_order_key = (
+        f'clerk:{clerk_user_id}:{course_id}'
+        if clerk_user_id
+        else f'buyer:{buyer_email}:{course_id}'
+    )
+    active_order = CoursePayment.query.filter_by(active_order_key=active_order_key).first()
+    if active_order:
+        if active_order.order_id:
+            return jsonify({
+                'success': True,
+                'order_id': active_order.order_id,
+                'amount': amount,
+                'course_id': course_id,
+            })
+        return jsonify({'success': False, 'message': 'Your payment order is still being prepared. Please try again shortly.'}), 409
+
+    payment_record = CoursePayment.query.filter_by(request_key=request_key).first()
+    if payment_record:
+        if (payment_record.course_id != course_id
+                or payment_record.amount != amount
+                or payment_record.buyer_email.lower() != buyer_email
+                or payment_record.clerk_user_id != clerk_user_id):
+            return jsonify({'success': False, 'message': 'This purchase request has already been used.'}), 409
+        if payment_record.order_id:
+            return jsonify({
+                'success': True,
+                'order_id': payment_record.order_id,
+                'amount': amount,
+                'course_id': course_id,
+            })
+        if payment_record.status == 'creating':
+            return jsonify({'success': False, 'message': 'Your payment order is still being prepared. Please try again shortly.'}), 409
+        payment_record.status = 'creating'
+        payment_record.active_order_key = active_order_key
+    else:
+        payment_record = CoursePayment(
+            request_key=request_key,
+            active_order_key=active_order_key,
+            course_id=course_id,
+            clerk_user_id=clerk_user_id,
+            course_user_id=stored_course_user_id,
+            buyer_name=buyer_name,
+            buyer_email=buyer_email,
+            buyer_phone=buyer_phone or None,
+            amount=amount,
+            currency='INR',
+            status='creating',
+        )
+        db.session.add(payment_record)
+
+    try:
+        db.session.commit()
         client = get_razorpay_client()
-        logging.info(f"[RAZORPAY] Creating course order: course_id={course_id}, amount={amount} paise (₹{course.price}), buyer={guest_email}, receipt={receipt}")
-
         order = client.order.create(data={
             'amount': amount,
             'currency': 'INR',
-            'receipt': receipt,
+            'receipt': f'crs_{course_id}_{uuid.uuid4().hex[:16]}',
             'payment_capture': 1,
             'notes': {
                 'course_id': str(course_id),
-                'course_title': course.title,
-                'buyer_name': guest_name,
-                'buyer_email': guest_email,
-                'buyer_phone': guest_phone
-            }
+                'course_title': course.title[:250],
+                'amount_paise': str(amount),
+                'buyer_name': buyer_name,
+                'buyer_email': buyer_email,
+                'buyer_phone': buyer_phone,
+                'clerk_user_id': clerk_user_id or '',
+                'course_user_id': str(stored_course_user_id or ''),
+            },
         })
-        logging.info(f"[RAZORPAY] Course order created: order_id={order['id']}, amount={order['amount']}, status={order['status']}")
-
+        payment_record.order_id = order['id']
+        payment_record.status = 'pending'
+        db.session.commit()
+        logging.info("Razorpay course order created for course_id=%s", course_id)
         return jsonify({
             'success': True,
             'order_id': order['id'],
             'amount': amount,
-            'course_id': course_id
+            'course_id': course_id,
         })
+    except Exception:
+        db.session.rollback()
+        try:
+            failed_record = CoursePayment.query.filter_by(request_key=request_key).first()
+            if failed_record and not failed_record.order_id:
+                failed_record.status = 'failed'
+                failed_record.active_order_key = None
+                db.session.commit()
+        except Exception:
+            db.session.rollback()
+            logging.exception("Could not update the failed course-order record.")
+        logging.exception("Razorpay course order creation failed for course_id=%s", course_id)
+        return jsonify({'success': False, 'message': 'We could not start your payment. Please try again.'}), 502
 
-    except Exception as e:
-        logging.error(f"[RAZORPAY] Course order creation FAILED: course_id={course_id}, error={type(e).__name__}: {e}", exc_info=True)
-        return jsonify({'success': False, 'message': str(e)}), 500
 
 @app.route('/course/payment/verify', methods=['POST'])
 def verify_course_payment():
-    """Verify course payment and grant access — login required"""
-    data = request.get_json()
+    """Verify a captured Razorpay payment before granting course access."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'success': False, 'message': 'Payment could not be verified. Please contact support if charged.'}), 400
 
-    payment_id  = data.get('razorpay_payment_id')
-    order_id    = data.get('razorpay_order_id')
-    signature   = data.get('razorpay_signature')
-    course_id   = data.get('course_id')
-    guest_name  = data.get('name',  '').strip()
-    guest_email = data.get('email', '').strip()
-    guest_phone = data.get('phone', '').strip()
-
-    clerk_user_id = get_clerk_user_id()
-    course_user   = get_course_user()
-
-    # Supplement guest fields from session if missing
-    if course_user:
-        if not guest_name  and course_user.name:  guest_name  = course_user.name
-        if not guest_email and course_user.email: guest_email = course_user.email
-        if not guest_phone and course_user.phone: guest_phone = course_user.phone
+    payment_id = str(data.get('razorpay_payment_id') or '').strip()
+    order_id = str(data.get('razorpay_order_id') or '').strip()
+    signature = str(data.get('razorpay_signature') or '').strip()
+    if not payment_id or not order_id or not signature:
+        return jsonify({'success': False, 'message': 'Payment could not be verified. Please contact support if charged.'}), 400
 
     try:
-        logging.info(f"[RAZORPAY] verify_course_payment: order_id={order_id}, payment_id={payment_id}, course_id={course_id}, buyer={guest_email}")
-
         client = get_razorpay_client()
         client.utility.verify_payment_signature({
-            'razorpay_order_id':   order_id,
+            'razorpay_order_id': order_id,
             'razorpay_payment_id': payment_id,
-            'razorpay_signature':  signature
+            'razorpay_signature': signature,
         })
-        logging.info(f"[RAZORPAY] Signature verified OK: order_id={order_id}, payment_id={payment_id}")
-
-        # Guard: reject duplicate payment_id
-        if UserCourseAccess.query.filter_by(payment_id=payment_id).first():
-            logging.warning(f"[RAZORPAY] Duplicate payment_id rejected: {payment_id}")
-            return jsonify({'success': False, 'message': 'Payment already processed'}), 400
-
-        # Fetch order server-side and validate course binding & amount
-        rz_order = client.order.fetch(order_id)
-        notes = rz_order.get('notes', {})
-        server_course_id = notes.get('course_id')
-        if str(server_course_id) != str(course_id):
-            logging.error(f"[RAZORPAY] course_id mismatch: order says {server_course_id}, client sent {course_id}")
-            return jsonify({'success': False, 'message': 'Payment does not match course'}), 400
-
-        course = Course.query.get(course_id)
-        if not course:
-            return jsonify({'success': False, 'message': 'Course not found'}), 404
-
-        # Validate amount matches course price
-        expected_amount = int(course.price) * 100
-        if rz_order.get('amount') != expected_amount:
-            logging.error(f"[RAZORPAY] Amount mismatch: order has {rz_order.get('amount')}, expected {expected_amount}")
-            return jsonify({'success': False, 'message': 'Payment amount does not match course price'}), 400
-
-        from datetime import timedelta as _td
-        _expires = None
-        if course.validity_days and course.validity_days > 0:
-            _expires = datetime.utcnow() + _td(days=course.validity_days)
-        access = UserCourseAccess(
-            clerk_user_id=clerk_user_id,
-            course_id=course_id,
-            payment_id=payment_id,
-            order_id=order_id,
-            payment_status='success',
-            amount_paid=course.price,
-            guest_name=guest_name,
-            guest_email=guest_email,
-            guest_phone=guest_phone,
-            account_created=False,
-            access_revoked=False,
-            expires_at=_expires,
+        order_entity = client.order.fetch(order_id)
+        payment_entity = client.payment.fetch(payment_id)
+        purchase = _complete_course_payment(
+            order_entity,
+            payment_entity,
+            establish_session=True,
         )
-        db.session.add(access)
-        db.session.commit()
-
-        # ── Always send purchase confirmation email ────────────────────────
-        buyer_email = guest_email
-        buyer_name  = guest_name
-        if not buyer_email and course_user:
-            buyer_email = course_user.email
-            buyer_name  = buyer_name or course_user.name
-        if buyer_email:
-            try:
-                import threading
-                from utils import send_course_purchase_confirmation
-                _be, _bn, _ct = buyer_email, buyer_name or 'Student', course.title
-                _cp = course.price
-                _mc = url_for('my_courses', _external=True)
-                _lu = url_for('user_login', _external=True)
-                threading.Thread(
-                    target=send_course_purchase_confirmation,
-                    kwargs=dict(email=_be, name=_bn, course_title=_ct, amount_paid=_cp, my_courses_url=_mc, login_url=_lu),
-                    daemon=True
-                ).start()
-            except Exception as _mail_err:
-                logging.warning(f"Purchase confirmation email thread failed (non-fatal): {_mail_err}")
-
-        # Auto-create CourseUser ONLY for truly new / unregistered buyers
-        already_logged_in = bool(clerk_user_id or course_user)
-        new_credentials = None  # default — overwritten below if account is auto-created
-        if not already_logged_in:
-            try:
-                if guest_email or guest_phone:
-                    existing_user = None
-                    if guest_email:
-                        existing_user = CourseUser.get_by_identifier(guest_email)
-                    if not existing_user and guest_phone:
-                        existing_user = CourseUser.get_by_identifier(guest_phone)
-
-                    if not existing_user:
-                        auto_password = CourseUser.generate_password()
-                        username = CourseUser.generate_username(guest_email)
-                        new_user = CourseUser(
-                            name=guest_name or 'User',
-                            email=guest_email or None,
-                            phone=guest_phone or None,
-                            must_change_password=False
-                        )
-                        new_user.set_password(auto_password)
-                        db.session.add(new_user)
-                        db.session.commit()
-
-                        # Mark account_created on the access record
-                        access.account_created = True
-                        db.session.commit()
-
-                        session['course_user_id'] = new_user.id
-
-                        import logging as _log
-                        _log.info(f"CourseUser created for {guest_email or guest_phone}")
-
-                        import threading as _threading
-                        from utils import send_whatsapp_credentials, send_email_credentials
-                        login_id   = guest_email or guest_phone
-                        _login_url = url_for('user_login', _external=True)
-                        _gp, _gn, _lid, _ap, _lu = guest_phone, guest_name or 'User', login_id, auto_password, _login_url
-                        _threading.Thread(
-                            target=send_whatsapp_credentials,
-                            kwargs=dict(phone=_gp, name=_gn, login_id=_lid, password=_ap, login_url=_lu),
-                            daemon=True
-                        ).start()
-                        if guest_email:
-                            _ge = guest_email
-                            _threading.Thread(
-                                target=send_email_credentials,
-                                kwargs=dict(email=_ge, name=_gn, login_id=_lid, password=_ap, login_url=_lu),
-                                daemon=True
-                            ).start()
-                        # Always return credentials in response so success screen can display them
-                        new_credentials = {'login_id': login_id, 'password': auto_password}
-                    else:
-                        session['course_user_id'] = existing_user.id
-                        new_credentials = None
-            except Exception as _e:
-                import logging as _log
-                _log.error(f"CourseUser creation error after payment: {_e}")
-                new_credentials = None
-
+        session['verified_course_payment'] = purchase
         return jsonify({
             'success': True,
-            'message': 'Payment successful! Your course access has been activated.',
-            'redirect_url': url_for('my_courses'),
-            'credentials': new_credentials,
+            'message': 'Payment confirmed. Your course access is ready.',
+            'redirect_url': url_for('payment_success', type='course'),
+            'confirmation_email_sent': purchase['confirmation_email_sent'],
+            'credentials_email_sent': purchase['credentials_email_sent'],
         })
-
     except razorpay.errors.SignatureVerificationError:
-        logging.warning(f"[RAZORPAY] Signature MISMATCH: order_id={order_id}, payment_id={payment_id}")
-        return jsonify({'success': False, 'message': 'Payment verification failed'}), 400
-    except Exception as e:
-        logging.error(f"[RAZORPAY] verify_course_payment FAILED: {type(e).__name__}: {e}", exc_info=True)
+        logging.warning("Razorpay course payment signature verification failed.")
+        return jsonify({'success': False, 'message': 'Payment verification failed. Please contact support if charged.'}), 400
+    except ValueError:
         db.session.rollback()
-        return jsonify({'success': False, 'message': str(e)}), 500
+        logging.warning("Razorpay course payment did not match a valid captured course order.")
+        return jsonify({'success': False, 'message': 'Payment is not confirmed yet. Please wait or contact support if charged.'}), 409
+    except Exception:
+        logging.exception("Razorpay course payment verification failed.")
+        db.session.rollback()
+        return jsonify({'success': False, 'message': 'We could not confirm the payment yet. Please contact support if charged.'}), 500
 
 
 @app.route('/payment/success')
 def payment_success():
     """Dedicated payment success page"""
+    payment_type = request.args.get('type', '')
+    purchase = session.get('verified_course_payment') if payment_type == 'course' else None
+    if payment_type == 'course' and not purchase:
+        return redirect(url_for('courses'))
+    is_logged_in = bool(get_clerk_user_id() or get_course_user())
+    access_url = purchase.get('access_url', '') if purchase else request.args.get('redirect', '')
+    if purchase and not is_logged_in:
+        access_url = url_for('user_login', next=url_for('my_courses'))
     return render_template('payment_success.html',
-        payment_type=request.args.get('type', ''),
-        message=request.args.get('message', ''),
-        course_title=request.args.get('course_title', ''),
-        redirect_url=request.args.get('redirect', ''),
-        email=request.args.get('email', ''),
-        is_logged_in=bool(get_clerk_user_id() or get_course_user())
+        payment_type=payment_type,
+        message='Your payment is confirmed and access is available.' if purchase else request.args.get('message', ''),
+        course_title=purchase.get('course_title', '') if purchase else request.args.get('course_title', ''),
+        redirect_url=access_url,
+        confirmation_email_sent=purchase.get('confirmation_email_sent', False) if purchase else False,
+        credentials_email_sent=purchase.get('credentials_email_sent', False) if purchase else False,
+        account_created=purchase.get('account_created', False) if purchase else False,
+        is_logged_in=is_logged_in
     )
 
 @app.route('/payment/failed')
@@ -5760,10 +6002,18 @@ def razorpay_webhook():
             pay_entity = event_payload.get('payment', {}).get('entity', {})
             payment_id = pay_entity.get('id', '')
             order_id = pay_entity.get('order_id', '')
-            amount = pay_entity.get('amount', 0)
-            method = pay_entity.get('method', '')
-            vpa = pay_entity.get('vpa', '')
-            logging.info(f"[RAZORPAY] payment.captured: payment_id={payment_id}, order_id={order_id}, amount={amount} paise (₹{amount//100}), method={method}, vpa={vpa}")
+            if not payment_id or not order_id:
+                return jsonify({'error': 'Invalid webhook event'}), 400
+
+            client = get_razorpay_client()
+            order_entity = client.order.fetch(order_id)
+            order_notes = order_entity.get('notes') or {}
+            if not order_notes.get('course_id'):
+                logging.info("Captured Razorpay payment is not a course order.")
+            else:
+                payment_entity = client.payment.fetch(payment_id)
+                _complete_course_payment(order_entity, payment_entity)
+                logging.info("Captured course payment reconciled for order_id=%s", order_id)
 
         elif event == 'payment.failed':
             pay_entity = event_payload.get('payment', {}).get('entity', {})
@@ -5793,9 +6043,10 @@ def razorpay_webhook():
 
         return jsonify({'status': 'ok'}), 200
 
-    except Exception as e:
-        logging.error(f"Webhook processing error: {e}", exc_info=True)
-        return jsonify({'error': str(e)}), 500
+    except Exception:
+        db.session.rollback()
+        logging.exception("Razorpay webhook processing failed.")
+        return jsonify({'error': 'Webhook processing failed'}), 500
 
 
 @app.route('/admin/subscriptions')
@@ -6370,6 +6621,49 @@ def admin_course_purchases():
         status_filter=status_filter,
         now=_dt_now.utcnow(),
     )
+
+
+@app.route('/admin/course-purchases/reconcile', methods=['POST'])
+def admin_reconcile_course_purchase():
+    """Recover a captured Razorpay course payment without creating another charge."""
+    if 'admin_logged_in' not in session:
+        return redirect(url_for('admin_login'))
+
+    order_id = request.form.get('order_id', '').strip()
+    if not order_id or len(order_id) > 200 or not re.fullmatch(r'[A-Za-z0-9_-]+', order_id):
+        flash('Enter a valid Razorpay order ID.', 'error')
+        return redirect(url_for('admin_course_purchases'))
+
+    try:
+        client = get_razorpay_client()
+        order_entity = client.order.fetch(order_id)
+        if not (order_entity.get('notes') or {}).get('course_id'):
+            flash('That order is not linked to a course purchase.', 'error')
+            return redirect(url_for('admin_course_purchases'))
+
+        payments = client.order.payments(order_id)
+        items = payments.get('items', []) if isinstance(payments, dict) else []
+        captured = [item for item in items if item.get('status') == 'captured']
+        if len(captured) != 1:
+            flash('No single captured payment was found. No access changes were made.', 'warning')
+            return redirect(url_for('admin_course_purchases'))
+
+        payment_entity = client.payment.fetch(captured[0].get('id'))
+        purchase = _complete_course_payment(order_entity, payment_entity)
+        emails_sent = (
+            purchase['confirmation_email_sent']
+            and (not purchase['account_created'] or purchase['credentials_email_sent'])
+        )
+        if emails_sent:
+            flash('Captured payment verified. Course access is active and required emails were sent.', 'success')
+        else:
+            flash('Captured payment verified and course access is active, but one or more emails could not be sent.', 'warning')
+    except Exception:
+        db.session.rollback()
+        logging.exception("Admin course-payment reconciliation failed.")
+        flash('The payment could not be verified. No new charge was made; check the order ID and try again.', 'error')
+
+    return redirect(url_for('admin_course_purchases'))
 
 
 @app.route('/admin/course-purchase/<int:purchase_id>/revoke', methods=['POST'])

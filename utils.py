@@ -396,8 +396,13 @@ def _send_via_resend(to_email, subject, html_body, plain_body, from_email, from_
 def send_email_credentials(email, name, login_id, password, login_url=None):
     """Send login credentials to user via Resend."""
     import logging
+    from html import escape
     login_url  = login_url or 'https://your-site.com/user/login'
     first_name = (name or 'Student').split()[0]
+    html_first_name = escape(first_name)
+    html_login_id = escape(str(login_id))
+    html_password = escape(str(password))
+    html_login_url = escape(login_url, quote=True)
     from_email, from_name = _get_resend_from()
 
     plain_body = f"""Hello {first_name},
@@ -411,7 +416,7 @@ Here are your login details:
 
 Login here: {login_url}
 
-You can change your password after logging in.
+You will be required to change this password the first time you log in.
 
 -- 
 Kshitiz Jaiswal | Unfiltered Commentator
@@ -433,7 +438,7 @@ Kshitiz Jaiswal | Unfiltered Commentator
       </tr>
       <tr>
         <td style="padding:32px;">
-          <p style="margin:0 0 16px;color:#1e293b;font-size:16px;">Hello <strong>{first_name}</strong>,</p>
+          <p style="margin:0 0 16px;color:#1e293b;font-size:16px;">Hello <strong>{html_first_name}</strong>,</p>
           <p style="margin:0 0 24px;color:#475569;font-size:15px;line-height:1.6;">
             Your account has been created. Use the details below to log in and access your course.
           </p>
@@ -441,27 +446,27 @@ Kshitiz Jaiswal | Unfiltered Commentator
             <tr>
               <td style="padding:14px 20px;border-bottom:1px solid #e2e8f0;">
                 <span style="color:#64748b;font-size:13px;display:block;margin-bottom:3px;">Login ID</span>
-                <strong style="color:#1e293b;font-size:15px;">{login_id}</strong>
+                <strong style="color:#1e293b;font-size:15px;">{html_login_id}</strong>
               </td>
             </tr>
             <tr>
               <td style="padding:14px 20px;">
                 <span style="color:#64748b;font-size:13px;display:block;margin-bottom:3px;">Password</span>
-                <strong style="color:#1e293b;font-size:15px;font-family:monospace;">{password}</strong>
+                <strong style="color:#1e293b;font-size:15px;font-family:monospace;">{html_password}</strong>
               </td>
             </tr>
           </table>
           <table width="100%" cellpadding="0" cellspacing="0">
             <tr>
               <td align="center" style="padding-bottom:24px;">
-                <a href="{login_url}" style="display:inline-block;background:#4f46e5;color:#ffffff;text-decoration:none;padding:14px 36px;border-radius:6px;font-weight:600;font-size:15px;">
+                <a href="{html_login_url}" style="display:inline-block;background:#4f46e5;color:#ffffff;text-decoration:none;padding:14px 36px;border-radius:6px;font-weight:600;font-size:15px;">
                   Log In to Your Course
                 </a>
               </td>
             </tr>
           </table>
           <p style="margin:0;color:#94a3b8;font-size:13px;text-align:center;">
-            You can change your password any time after logging in.
+            You will be asked to change this password the first time you log in.
           </p>
         </td>
       </tr>
@@ -469,7 +474,7 @@ Kshitiz Jaiswal | Unfiltered Commentator
         <td style="background:#f8fafc;padding:18px 32px;border-top:1px solid #e2e8f0;text-align:center;">
           <p style="margin:0;color:#94a3b8;font-size:12px;">
             Kshitiz Jaiswal | Unfiltered Commentator<br>
-            <a href="{login_url}" style="color:#6366f1;text-decoration:none;">{login_url}</a>
+            <a href="{html_login_url}" style="color:#6366f1;text-decoration:none;">{html_login_url}</a>
           </p>
         </td>
       </tr>
@@ -486,11 +491,17 @@ Kshitiz Jaiswal | Unfiltered Commentator
 def send_course_purchase_confirmation(email, name, course_title, amount_paid, my_courses_url=None, login_url=None):
     """Send a purchase confirmation email after every successful course payment via Resend."""
     import logging
+    from html import escape
     from_email, from_name = _get_resend_from()
     my_courses_url = my_courses_url or login_url or 'https://your-site.com/my-courses'
     login_url      = login_url or 'https://your-site.com/user/login'
     first_name     = (name or 'Student').split()[0]
     amount_str     = f"₹{int(amount_paid):,}" if amount_paid else ''
+    html_first_name = escape(first_name)
+    html_course_title = escape(str(course_title))
+    html_amount = escape(amount_str)
+    html_courses_url = escape(my_courses_url, quote=True)
+    html_login_url = escape(login_url, quote=True)
 
     plain_body = f"""Hello {first_name},
 
@@ -520,7 +531,7 @@ Kshitiz Jaiswal | Unfiltered Commentator
       </tr>
       <tr>
         <td style="padding:32px;">
-          <p style="margin:0 0 16px;color:#1e293b;font-size:16px;">Hello <strong>{first_name}</strong>,</p>
+          <p style="margin:0 0 16px;color:#1e293b;font-size:16px;">Hello <strong>{html_first_name}</strong>,</p>
           <p style="margin:0 0 24px;color:#475569;font-size:15px;line-height:1.6;">
             Your payment was successful. You now have full access to:
           </p>
@@ -528,15 +539,15 @@ Kshitiz Jaiswal | Unfiltered Commentator
             <tr>
               <td style="padding:18px 20px;">
                 <span style="color:#7f1d1d;font-size:13px;display:block;margin-bottom:4px;font-weight:600;text-transform:uppercase;letter-spacing:.5px;">Course</span>
-                <strong style="color:#1e293b;font-size:17px;">{course_title}</strong>
-                {f'<br><span style="color:#dc2626;font-size:14px;margin-top:6px;display:block;">Amount Paid: {amount_str}</span>' if amount_str else ''}
+                <strong style="color:#1e293b;font-size:17px;">{html_course_title}</strong>
+                {f'<br><span style="color:#dc2626;font-size:14px;margin-top:6px;display:block;">Amount Paid: {html_amount}</span>' if amount_str else ''}
               </td>
             </tr>
           </table>
           <table width="100%" cellpadding="0" cellspacing="0">
             <tr>
               <td align="center" style="padding-bottom:24px;">
-                <a href="{my_courses_url}" style="display:inline-block;background:#dc2626;color:#ffffff;text-decoration:none;padding:14px 36px;border-radius:6px;font-weight:600;font-size:15px;">
+                <a href="{html_courses_url}" style="display:inline-block;background:#dc2626;color:#ffffff;text-decoration:none;padding:14px 36px;border-radius:6px;font-weight:600;font-size:15px;">
                   Go to My Courses
                 </a>
               </td>
@@ -551,7 +562,7 @@ Kshitiz Jaiswal | Unfiltered Commentator
         <td style="background:#f8fafc;padding:18px 32px;border-top:1px solid #e2e8f0;text-align:center;">
           <p style="margin:0;color:#94a3b8;font-size:12px;">
             Kshitiz Jaiswal | Unfiltered Commentator<br>
-            <a href="{login_url}" style="color:#dc2626;text-decoration:none;">{login_url}</a>
+            <a href="{html_login_url}" style="color:#dc2626;text-decoration:none;">{html_login_url}</a>
           </p>
         </td>
       </tr>

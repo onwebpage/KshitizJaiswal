@@ -1,6 +1,7 @@
 import os
 import logging
 import traceback
+import re
 from collections import deque
 from datetime import datetime
 from flask import Flask
@@ -61,6 +62,10 @@ def _build_replit_pg_url():
             return f"postgresql://{user}:{password}@{host}:{port}/{dbname}"
         return f"postgresql://{user}@{host}:{port}/{dbname}"
     return None
+
+
+class _CriticalSchemaMigrationError(RuntimeError):
+    pass
 
 def _is_external_db(url):
     """Return True when the URL is NOT Replit's internal helium database."""
@@ -151,6 +156,140 @@ with app.app_context():
                 db.session.rollback()
                 logging.warning(f"Migration skipped {table}.{column}: {_e}")
 
+        def _make_course_access_clerk_id_nullable():
+            """Rebuild the SQLite table transactionally, preserving every row and index."""
+            if db.engine.dialect.name != "sqlite":
+                return
+
+            raw_connection = db.engine.raw_connection()
+            cursor = raw_connection.cursor()
+            try:
+                cursor.execute("PRAGMA foreign_keys=OFF")
+                cursor.execute("BEGIN IMMEDIATE")
+                schema_row = cursor.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='user_course_access'"
+                ).fetchone()
+                if not schema_row or not schema_row[0]:
+                    raw_connection.rollback()
+                    return
+
+                columns = cursor.execute("PRAGMA table_info(user_course_access)").fetchall()
+                clerk_column = next((column for column in columns if column[1] == "clerk_user_id"), None)
+                if not clerk_column or not clerk_column[3]:
+                    raw_connection.rollback()
+                    return
+
+                original_ddl = schema_row[0]
+                table_match = re.match(
+                    r'(?is)(\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?)'
+                    r'(?P<table>"[^"]+"|`[^`]+`|\[[^\]]+\]|[^\s(]+)',
+                    original_ddl,
+                )
+                if not table_match:
+                    raise _CriticalSchemaMigrationError(
+                        "Could not safely parse the user_course_access SQLite schema."
+                    )
+
+                temp_table = "user_course_access_nullable_migration"
+                if cursor.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                    (temp_table,),
+                ).fetchone():
+                    raise _CriticalSchemaMigrationError(
+                        "A prior user_course_access migration table exists; refusing to overwrite it."
+                    )
+
+                rewritten_ddl = (
+                    original_ddl[:table_match.start("table")]
+                    + temp_table
+                    + original_ddl[table_match.end("table"):]
+                )
+                rewritten_ddl, changed = re.subn(
+                    r'(?i)(["`\[]?clerk_user_id["`\]]?\s+VARCHAR\s*\(\s*100\s*\))'
+                    r'\s+NOT\s+NULL\b',
+                    r'\1',
+                    rewritten_ddl,
+                    count=1,
+                )
+                if changed != 1:
+                    raise _CriticalSchemaMigrationError(
+                        "Could not safely make user_course_access.clerk_user_id nullable."
+                    )
+
+                objects = cursor.execute(
+                    "SELECT type, sql FROM sqlite_master "
+                    "WHERE tbl_name='user_course_access' "
+                    "AND type IN ('index', 'trigger') AND sql IS NOT NULL"
+                ).fetchall()
+                quoted_columns = [
+                    '"' + column[1].replace('"', '""') + '"'
+                    for column in columns
+                ]
+                column_sql = ", ".join(quoted_columns)
+                before_count = cursor.execute(
+                    "SELECT COUNT(*) FROM user_course_access"
+                ).fetchone()[0]
+                before_foreign_keys = cursor.execute(
+                    "PRAGMA foreign_key_check(user_course_access)"
+                ).fetchall()
+
+                cursor.execute(rewritten_ddl)
+                cursor.execute(
+                    f"INSERT INTO {temp_table} ({column_sql}) "
+                    f"SELECT {column_sql} FROM user_course_access"
+                )
+                after_count = cursor.execute(
+                    f"SELECT COUNT(*) FROM {temp_table}"
+                ).fetchone()[0]
+                differences = " OR ".join(
+                    f'old.{column} IS NOT new.{column}'
+                    for column in quoted_columns
+                )
+                changed_rows = cursor.execute(
+                    f"SELECT COUNT(*) FROM user_course_access AS old "
+                    f"LEFT JOIN {temp_table} AS new ON old.id = new.id "
+                    f"WHERE new.id IS NULL OR {differences}"
+                ).fetchone()[0]
+                if before_count != after_count or changed_rows:
+                    raise _CriticalSchemaMigrationError(
+                        "The user_course_access copy did not preserve all existing rows."
+                    )
+
+                cursor.execute("DROP TABLE user_course_access")
+                cursor.execute(
+                    f"ALTER TABLE {temp_table} RENAME TO user_course_access"
+                )
+                for _, object_sql in objects:
+                    cursor.execute(object_sql)
+
+                after_foreign_keys = cursor.execute(
+                    "PRAGMA foreign_key_check(user_course_access)"
+                ).fetchall()
+                if before_foreign_keys != after_foreign_keys:
+                    raise _CriticalSchemaMigrationError(
+                        "The user_course_access migration changed foreign-key integrity."
+                    )
+
+                raw_connection.commit()
+                logging.info(
+                    "Migration: made user_course_access.clerk_user_id nullable "
+                    "without changing existing enrollment rows"
+                )
+            except Exception as migration_error:
+                raw_connection.rollback()
+                logging.exception("Critical user_course_access SQLite migration failed")
+                if isinstance(migration_error, _CriticalSchemaMigrationError):
+                    raise
+                raise _CriticalSchemaMigrationError(
+                    "Could not safely migrate user_course_access.clerk_user_id."
+                ) from migration_error
+            finally:
+                try:
+                    cursor.execute("PRAGMA foreign_keys=ON")
+                finally:
+                    cursor.close()
+                    raw_connection.close()
+
         # Add missing columns (safe for both PostgreSQL and SQLite)
         _add_column("user_course_access", "guest_name",           "VARCHAR(200)")
         _add_column("user_course_access", "guest_email",          "VARCHAR(200)")
@@ -189,6 +328,8 @@ with app.app_context():
         _add_column("course",             "validity_days",        "INTEGER")
         _add_column("course",             "original_price",       "INTEGER")
 
+        _make_course_access_clerk_id_nullable()
+
         # PostgreSQL-only migrations (silently ignored on SQLite)
         pg_only = [
             "ALTER TABLE user_course_access ALTER COLUMN clerk_user_id DROP NOT NULL",
@@ -223,6 +364,8 @@ with app.app_context():
     except Exception as e:
         logging.error(f"Failed to create database tables: {e}")
         logging.warning("App will continue but database operations may fail")
+        if isinstance(e, _CriticalSchemaMigrationError):
+            raise
 
 # ── CSRF token available in all templates ────────────────────────────────────
 @app.context_processor

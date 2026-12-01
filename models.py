@@ -565,6 +565,7 @@ class Course(db.Model):
             'thumbnail': self.thumbnail or '',
             'preview_video_url': self.preview_video_url or '',
             'price': self.price,
+            'validity_days': self.validity_days,
             'is_active': self.is_active,
             'sort_order': self.sort_order,
             'modules': [module.to_dict() for module in self.modules]
@@ -678,9 +679,9 @@ class UserCourseAccess(db.Model):
         """Check if a guest (by email) has access to a course"""
         if not email:
             return False
-        access = UserCourseAccess.query.filter_by(
-            guest_email=email,
-            course_id=course_id
+        access = UserCourseAccess.query.filter(
+            db.func.lower(UserCourseAccess.guest_email) == email.strip().lower(),
+            UserCourseAccess.course_id == course_id,
         ).first()
         if access and not access.access_revoked:
             if access.expires_at is None or access.expires_at > datetime.utcnow():
@@ -784,6 +785,34 @@ class CourseUser(db.Model):
             'must_change_password': self.must_change_password,
             'created_at': self.created_at.isoformat() if self.created_at else ''
         }
+
+
+class CoursePayment(db.Model):
+    """Idempotency and recovery ledger for Razorpay course purchases."""
+    __tablename__ = 'course_payment'
+
+    id = db.Column(db.Integer, primary_key=True)
+    request_key = db.Column(db.String(100), unique=True, nullable=False)
+    active_order_key = db.Column(db.String(300), unique=True)
+    order_id = db.Column(db.String(200), unique=True)
+    payment_id = db.Column(db.String(200), unique=True)
+    course_id = db.Column(db.Integer, db.ForeignKey('course.id'), nullable=False)
+    clerk_user_id = db.Column(db.String(100))
+    course_user_id = db.Column(db.Integer, db.ForeignKey('course_user.id'))
+    buyer_name = db.Column(db.String(200), nullable=False)
+    buyer_email = db.Column(db.String(200), nullable=False)
+    buyer_phone = db.Column(db.String(20))
+    amount = db.Column(db.Integer, nullable=False)
+    currency = db.Column(db.String(3), nullable=False, default='INR')
+    status = db.Column(db.String(30), nullable=False, default='creating')
+    account_created = db.Column(db.Boolean, nullable=False, default=False)
+    confirmation_email_sent = db.Column(db.Boolean, nullable=False, default=False)
+    credentials_email_sent = db.Column(db.Boolean, nullable=False, default=False)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    paid_at = db.Column(db.DateTime)
+
+    course = db.relationship('Course')
+    course_user = db.relationship('CourseUser')
 
 
 class SiteConfig(db.Model):

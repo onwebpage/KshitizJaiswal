@@ -34,7 +34,7 @@
                     </div>
                     <div class="course-info-badge">
                         <i class="fas fa-infinity"></i>
-                        <span>Lifetime Access</span>
+                        <span>{% if course.validity_days and course.validity_days > 0 %}{{ course.validity_days }}-Day Access{% else %}Lifetime Access{% endif %}</span>
                     </div>
                 </div>
                 
@@ -373,7 +373,7 @@ if (pvBtn) {
                         <div style="color:#16a34a;font-weight:700;font-size:.9rem;margin-bottom:4px;">
                             <i class="fas fa-check-circle me-1"></i>You're Enrolled!
                         </div>
-                        <div style="color:#555;font-size:.82rem;">Lifetime access • All lessons unlocked</div>
+                        <div style="color:#555;font-size:.82rem;">{% if course.validity_days and course.validity_days > 0 %}{{ course.validity_days }}-day access period{% else %}Lifetime access{% endif %} • All lessons unlocked</div>
                     </div>
                     {% if resume_lesson_id %}
                     <a href="{{ url_for('lesson_view', course_id=course.id, lesson_id=resume_lesson_id) }}" class="btn-purchase w-100 mb-3">
@@ -725,7 +725,7 @@ document.addEventListener('keydown', function(e) {
             <div class="modal-body p-4">
                 <div class="price-display text-center mb-4 p-3" style="background:#f8fafc; border-radius:12px;">
                     <span style="font-size:2rem; font-weight:700; color:#cc0000;">₹<span id="purchaseModalPrice"></span></span>
-                    <p class="text-muted small mb-0 mt-1"><i class="fas fa-infinity me-1"></i>Lifetime Access</p>
+                    <p class="text-muted small mb-0 mt-1"><i class="fas fa-infinity me-1"></i>{% if course.validity_days and course.validity_days > 0 %}{{ course.validity_days }}-Day Access{% else %}Lifetime Access{% endif %}</p>
                 </div>
                 <form id="purchaseForm" novalidate>
                     <div class="mb-3">
@@ -762,10 +762,14 @@ const razorpayKey = "{{ razorpay_key }}";
 let _activeCourseId   = null;
 let _activeCoursePrice = null;
 let _activeAuthType   = null;
+let _purchaseRequestKey = null;
 
 function purchaseCourse(courseId, price) {
     _activeCourseId    = courseId;
     _activeCoursePrice = price;
+    _purchaseRequestKey = window.crypto?.randomUUID
+        ? window.crypto.randomUUID()
+        : 'purchase-' + Date.now() + '-' + Math.random().toString(36).slice(2);
 
     document.getElementById('purchaseModalPrice').textContent      = price;
     document.getElementById('purchaseModalCourseName').textContent =
@@ -819,7 +823,7 @@ document.getElementById('purchaseForm').addEventListener('submit', async functio
         const response = await fetch(`/course/${_activeCourseId}/purchase`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name, email, phone })
+            body: JSON.stringify({ name, email, phone, request_key: _purchaseRequestKey })
         });
         const data = await response.json();
 
@@ -850,21 +854,19 @@ document.getElementById('purchaseForm').addEventListener('submit', async functio
                         body: JSON.stringify({
                             razorpay_payment_id: paymentResponse.razorpay_payment_id,
                             razorpay_order_id: paymentResponse.razorpay_order_id,
-                            razorpay_signature: paymentResponse.razorpay_signature,
-                            course_id: _activeCourseId,
-                            name, email, phone
+                            razorpay_signature: paymentResponse.razorpay_signature
                         })
                     });
                     const verifyData = await verifyResponse.json();
                     console.log('[RAZORPAY] Verify response:', verifyData);
                     if (verifyData.success) {
-                        showPaymentSuccess(verifyData.redirect_url, email, verifyData.credentials);
+                        window.location.assign(verifyData.redirect_url);
                     } else {
                         showPaymentFailure(verifyData.message || 'Payment verification failed. Please contact support.');
                     }
                 } catch(verifyErr) {
                     console.error('[RAZORPAY] Verify call failed:', verifyErr);
-                    showPaymentFailure('Payment received but verification failed. Please contact support with your payment ID: ' + paymentResponse.razorpay_payment_id);
+                    showPaymentFailure('Payment received but verification failed. Please contact support with order ID ' + paymentResponse.razorpay_order_id + ' and payment ID ' + paymentResponse.razorpay_payment_id + '.');
                 }
             },
             modal: {
@@ -904,99 +906,6 @@ if (new URLSearchParams(window.location.search).get('buy') === '1') {
 }
 
 const _WA_SUPPORT     = "{{ whatsapp_support_phone }}";
-const _MY_COURSES_URL = "{{ url_for('my_courses') }}";
-const _LOGIN_URL      = "{{ url_for('user_login') }}";
-const _COURSES_URL    = "{{ url_for('courses') }}";
-
-function showPaymentSuccess(redirectUrl, email, credentials) {
-    const overlay = document.createElement('div');
-    overlay.id = 'paymentSuccessOverlay';
-    overlay.style.cssText = 'position:fixed;inset:0;background:rgba(15,23,42,0.8);z-index:9999;display:flex;align-items:center;justify-content:center;padding:12px;overflow-y:auto;backdrop-filter:blur(4px);';
-
-    const waSection = _WA_SUPPORT ? `
-        <div style="border-top:1px solid #e2e8f0;padding-top:20px;margin-top:4px;">
-            <p style="font-weight:700;color:#1e293b;margin:0 0 12px;font-size:1rem;">Need Help? We're here for you.</p>
-            <a href="https://wa.me/${_WA_SUPPORT}?text=Hi%2C+I+just+purchased+a+course+and+need+help+getting+started."
-               data-whatsapp-link="https://wa.me/${_WA_SUPPORT}?text=Hi%2C+I+just+purchased+a+course+and+need+help+getting+started."
-               data-whatsapp-fallback="https://web.whatsapp.com/send?phone=${_WA_SUPPORT}"
-               class="js-whatsapp-link"
-               style="display:flex;align-items:center;justify-content:center;gap:10px;background:#25D366;color:#fff;text-decoration:none;padding:15px;border-radius:14px;font-weight:700;font-size:1rem;box-shadow:0 6px 20px rgba(37,211,102,0.4);transition:transform 0.2s;"
-               onmouseover="this.style.transform='translateY(-2px)'" onmouseout="this.style.transform='translateY(0)'">
-                <i class="fab fa-whatsapp" style="font-size:1.4rem;"></i>
-                Chat with us on WhatsApp
-            </a>
-        </div>` : '';
-
-    const credSection = credentials ? `
-        <div style="background:linear-gradient(135deg,#fefce8,#fef08a33);border:2px solid #fbbf24;border-radius:14px;padding:18px 20px;margin-bottom:12px;text-align:left;">
-            <p style="font-weight:700;color:#92400e;margin:0 0 12px;font-size:0.95rem;display:flex;align-items:center;gap:8px;">
-                <i class="fas fa-key" style="color:#d97706;"></i> Save Your Login Details
-            </p>
-            <div style="background:#fff;border-radius:10px;padding:12px 14px;font-size:0.85rem;line-height:1.9;border:1px solid #fde68a;">
-                <div><span style="color:#78716c;min-width:80px;display:inline-block;">Login ID:</span> <strong style="color:#1e293b;font-family:monospace;">${credentials.login_id}</strong></div>
-                <div><span style="color:#78716c;min-width:80px;display:inline-block;">Password:</span> <strong style="color:#1e293b;font-family:monospace;font-size:1rem;letter-spacing:1px;">${credentials.password}</strong></div>
-                <div style="margin-top:4px;"><span style="color:#78716c;min-width:80px;display:inline-block;">Login at:</span> <a href="${_LOGIN_URL}" style="color:#2563eb;">${window.location.origin}${_LOGIN_URL}</a></div>
-            </div>
-            <p style="color:#92400e;font-size:0.75rem;margin:8px 0 0;"><i class="fas fa-camera me-1"></i>Screenshot karo ya copy karo — email bhi bheja gaya hai ${email ? '(<strong>' + email + '</strong>)' : ''}.</p>
-        </div>` : `
-        <div style="background:linear-gradient(135deg,#eff6ff,#dbeafe);border:1px solid #93c5fd;border-radius:14px;padding:16px 20px;margin-bottom:12px;text-align:left;">
-            <div style="display:flex;align-items:flex-start;gap:12px;">
-                <div style="width:42px;height:42px;background:linear-gradient(135deg,#3b82f6,#2563eb);border-radius:50%;display:flex;align-items:center;justify-content:center;flex-shrink:0;">
-                    <i class="fas fa-envelope" style="color:#fff;font-size:1rem;"></i>
-                </div>
-                <div>
-                    <p style="font-weight:700;color:#1d4ed8;margin:0 0 4px;font-size:0.95rem;">Login Details Emailed!</p>
-                    <p style="color:#1e40af;font-size:0.82rem;margin:0;line-height:1.5;">Your login credentials have been sent to <strong>${email}</strong>. Check inbox &amp; spam.</p>
-                </div>
-            </div>
-        </div>`;
-
-    overlay.innerHTML = `
-        <div style="background:#fff;border-radius:24px;max-width:460px;width:100%;padding:36px 28px;text-align:center;box-shadow:0 30px 80px rgba(0,0,0,0.4);margin:auto;">
-
-            <div style="width:80px;height:80px;background:linear-gradient(135deg,#43e97b,#38f9d7);border-radius:50%;display:flex;align-items:center;justify-content:center;margin:0 auto 20px;box-shadow:0 8px 24px rgba(67,233,123,0.45);">
-                <i class="fas fa-check" style="color:#fff;font-size:34px;"></i>
-            </div>
-            <h3 style="font-weight:800;color:#1e293b;margin:0 0 8px;font-size:1.6rem;">Payment Successful! 🎉</h3>
-            <p style="color:#64748b;margin:0 0 24px;font-size:0.95rem;">Your course access has been activated instantly.</p>
-
-            <div style="background:linear-gradient(135deg,#f0fdf4,#dcfce7);border:1px solid #86efac;border-radius:14px;padding:18px 20px;margin-bottom:12px;text-align:left;">
-                <div style="display:flex;align-items:flex-start;gap:12px;">
-                    <div style="width:42px;height:42px;background:linear-gradient(135deg,#10b981,#059669);border-radius:50%;display:flex;align-items:center;justify-content:center;flex-shrink:0;">
-                        <i class="fas fa-unlock-alt" style="color:#fff;font-size:1.1rem;"></i>
-                    </div>
-                    <div>
-                        <p style="font-weight:700;color:#166534;margin:0 0 4px;font-size:0.95rem;">Course Unlocked!</p>
-                        <p style="color:#15803d;font-size:0.82rem;margin:0;line-height:1.5;">Your course is now in your <strong>My Courses</strong> dashboard. Start learning right away!</p>
-                    </div>
-                </div>
-            </div>
-            ${credSection}
-
-            <a href="${_MY_COURSES_URL}"
-               style="display:flex;align-items:center;justify-content:center;gap:10px;background:linear-gradient(135deg,#7c3aed,#4f46e5);color:#fff;text-decoration:none;padding:16px;border-radius:14px;font-weight:700;font-size:1.05rem;margin-bottom:10px;box-shadow:0 8px 24px rgba(124,58,237,0.38);">
-                <i class="fas fa-graduation-cap"></i>
-                Go to My Courses
-            </a>
-            <a href="${redirectUrl || _COURSES_URL}"
-               style="display:flex;align-items:center;justify-content:center;gap:8px;background:#f1f5f9;color:#475569;text-decoration:none;padding:13px;border-radius:12px;font-weight:600;font-size:0.9rem;margin-bottom:20px;">
-                <i class="fas fa-play-circle" style="color:#667eea;"></i>
-                View Course Now
-            </a>
-
-            ${waSection}
-
-            <p style="color:#cbd5e1;font-size:0.72rem;margin:18px 0 0;">
-                <i class="fas fa-shield-alt" style="color:#10b981;margin-right:4px;"></i>Payment secured by Razorpay
-            </p>
-        </div>`;
-
-    document.body.appendChild(overlay);
-    if (window.bindWhatsAppLinks) window.bindWhatsAppLinks();
-    overlay.addEventListener('click', function(e) {
-        if (e.target === overlay) window.location.href = _MY_COURSES_URL;
-    });
-}
 
 function showPaymentFailure(message) {
     const overlay = document.createElement('div');
@@ -1017,7 +926,7 @@ function showPaymentFailure(message) {
                 <i class="fas fa-times" style="color:#ef4444;font-size:28px;"></i>
             </div>
             <h4 style="font-weight:800;color:#1e293b;margin:0 0 10px;">Payment Issue</h4>
-            <p style="color:#64748b;margin:0 0 24px;font-size:0.9rem;">${message}</p>
+            <p id="paymentFailureMessage" style="color:#64748b;margin:0 0 24px;font-size:0.9rem;"></p>
             <div style="display:flex;flex-direction:column;gap:10px;">
                 <button onclick="document.querySelector('#paymentSuccessOverlay, [style*=\"position:fixed\"]')?.remove(); this.closest('[style]').remove();"
                     style="background:linear-gradient(135deg,#7c3aed,#4f46e5);color:#fff;border:none;padding:13px;border-radius:12px;font-weight:700;cursor:pointer;font-size:0.95rem;">
@@ -1026,6 +935,7 @@ function showPaymentFailure(message) {
                 ${waHelp}
             </div>
         </div>`;
+    overlay.querySelector('#paymentFailureMessage').textContent = message;
     overlay.addEventListener('click', function(e) { if (e.target === overlay) overlay.remove(); });
     document.body.appendChild(overlay);
     if (window.bindWhatsAppLinks) window.bindWhatsAppLinks();
